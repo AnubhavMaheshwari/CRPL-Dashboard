@@ -1,5 +1,8 @@
 """Read the Master tab without running macros. Amounts stay in rupees."""
+import ipaddress
+import re
 from io import BytesIO
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from zipfile import ZipFile
 import pandas as pd
 from openpyxl import load_workbook
@@ -7,6 +10,69 @@ from openpyxl.utils import get_column_letter
 
 NET = "Net payable pending"
 CR = 10_000_000
+
+
+def with_query_param(url: str, key: str, value: str) -> str:
+    """Return URL with query parameter key set to value."""
+    parsed = urlparse(url)
+    params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != key]
+    params.append((key, value))
+    return urlunparse(parsed._replace(query=urlencode(params)))
+
+
+def normalize_excel_url(raw_url: str) -> str:
+    """Validate an HTTPS Excel URL and convert common cloud share links to direct downloads."""
+    url = (raw_url or "").strip()
+    if not url:
+        raise ValueError("Enter an HTTPS Excel link.")
+    if not url.lower().startswith("https://"):
+        raise ValueError("Use an HTTPS download address (starting with https://).")
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        raise ValueError("Local or private network URLs are not allowed.")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError("Local or private network URLs are not allowed.")
+    except ValueError as exc:
+        if "not allowed" in str(exc):
+            raise
+
+    path = parsed.path or ""
+
+    # Google Sheets -> full workbook .xlsx export (preserves Master tab)
+    if host == "docs.google.com":
+        m = re.match(r"^/spreadsheets/(?:u/\d+/)?d/([a-zA-Z0-9_-]+)", path)
+        if m:
+            return f"https://docs.google.com/spreadsheets/d/{m.group(1)}/export?format=xlsx"
+
+    # Google Drive file share -> direct download
+    if host in ("drive.google.com", "drive.usercontent.google.com"):
+        m = re.match(r"^/file/(?:u/\d+/)?d/([a-zA-Z0-9_-]+)", path)
+        if m:
+            return f"https://drive.google.com/uc?export=download&id={m.group(1)}"
+        qs = dict(parse_qsl(parsed.query))
+        if path in ("/open", "/uc") and qs.get("id"):
+            return f"https://drive.google.com/uc?export=download&id={qs['id']}"
+
+    # Dropbox share -> force dl=1
+    if host == "dropbox.com" or host.endswith(".dropbox.com"):
+        return with_query_param(url, "dl", "1")
+
+    # SharePoint / OneDrive direct download parameter
+    if host.endswith(".sharepoint.com") or host == "onedrive.live.com":
+        if "/:x:/" in path or "/_layouts/15/" in path or host == "onedrive.live.com":
+            return with_query_param(url, "download", "1")
+
+    # GitHub blob -> raw download
+    if host == "github.com":
+        m = re.match(r"^/([^/]+/[^/]+)/blob/(.+)$", path)
+        if m:
+            return f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}"
+
+    return url
 
 def calculate(d):
     d = d.copy()

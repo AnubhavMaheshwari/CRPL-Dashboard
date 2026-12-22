@@ -9,6 +9,19 @@ To run manually from this folder in a Python environment, use
     python -m pip install -r requirements.txt
     python -m streamlit run app.py --server.address localhost
 
+## Shareable Excel links
+
+If `EXCEL_URL` and `EXCEL_FILE` are not set, anyone opening the dashboard can paste a shareable HTTPS link directly in the **Paste Shareable Excel Link** tab (or sidebar **Shareable Excel link** panel), or open the dashboard directly with a `?url=...` query parameter:
+
+    https://your-app.streamlit.app/?url=https%3A%2F%2Fdocs.google.com%2Fspreadsheets%2Fd%2F...
+
+Supported link types (must be shared as **Anyone with the link can view** with no login required):
+- **Google Sheets** (`docs.google.com/spreadsheets/d/...`) — automatically exported as `.xlsx` so the `Master` tab is read.
+- **Google Drive** (`drive.google.com/file/d/...` or `?id=...`) — automatically converted to a direct download.
+- **OneDrive / SharePoint** (`1drv.ms`, `onedrive.live.com`, `*.sharepoint.com`) — automatically appends `download=1`.
+- **Dropbox** (`dropbox.com/...`) — automatically forces `dl=1`.
+- **GitHub / Direct HTTPS `.xlsx` or `.xlsm` links**.
+
 ## Connect a regularly updated file
 
 Use one setting in .streamlit/secrets.toml or an environment variable. An EXCEL_URL takes priority over EXCEL_FILE.

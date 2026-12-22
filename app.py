@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import html
 import os
+from urllib.parse import quote
 
 import pandas as pd
 import requests
@@ -20,7 +21,7 @@ from charts import (
     timeline_chart,
     top_clients_chart,
 )
-from tracker import CR, NET, group_table, read_book
+from tracker import CR, NET, group_table, normalize_excel_url, read_book, with_query_param
 
 st.set_page_config(
     page_title="CRPL | Recovery Dashboard",
@@ -215,16 +216,37 @@ def inject_styles():
 
 @st.cache_data(ttl=60, max_entries=3, show_spinner=False)
 def fetch(url, version):
-    if not url.startswith("https://"):
-        raise ValueError("Use an HTTPS download address.")
-    with requests.get(url, timeout=(8, 30), stream=True) as response:
-        response.raise_for_status()
-        buf = bytearray()
-        for part in response.iter_content(65536):
-            buf.extend(part)
-            if len(buf) > 50_000_000:
-                raise ValueError("Download exceeds 50 MB.")
-    return bytes(buf), datetime.now(IST)
+    target = normalize_excel_url(url)
+    headers = {"User-Agent": "CRPL-Recovery-Dashboard/1.0"}
+
+    def _download(download_url):
+        with requests.get(
+            download_url,
+            headers=headers,
+            timeout=(8, 30),
+            stream=True,
+            allow_redirects=True,
+        ) as response:
+            response.raise_for_status()
+            buf = bytearray()
+            for part in response.iter_content(65536):
+                buf.extend(part)
+                if len(buf) > 50_000_000:
+                    raise ValueError("Download exceeds 50 MB.")
+            return bytes(buf), response.url
+
+    data, final_url = _download(target)
+    if not data.startswith(b"PK") and ("onedrive.live.com" in final_url or "sharepoint.com" in final_url):
+        retry_url = with_query_param(final_url, "download", "1")
+        if retry_url != final_url:
+            data, final_url = _download(retry_url)
+    if not data.startswith(b"PK"):
+        raise ValueError(
+            "This link returned a web preview or sign-in page instead of an Excel file. "
+            "Set sharing to 'Anyone with the link can view' (Google Sheets, Google Drive, OneDrive, Dropbox) "
+            "or upload the workbook directly."
+        )
+    return data, datetime.now(IST)
 
 
 @st.cache_data(max_entries=4, show_spinner=False)
@@ -542,9 +564,31 @@ def ledgers(d, names):
         st.dataframe(full, hide_index=True, width="stretch")
 
 
+def _activate_shared_link(raw_link):
+    cleaned = (raw_link or "").strip()
+    normalize_excel_url(cleaned)
+    st.session_state["shared_url"] = cleaned
+    st.query_params["url"] = cleaned
+
+
+def _clear_shared_link():
+    st.session_state.pop("shared_url", None)
+    for param in ("url", "excel"):
+        if param in st.query_params:
+            del st.query_params[param]
+
+
 inject_styles()
-url = setting("EXCEL_URL")
-path = setting("EXCEL_FILE")
+env_url = setting("EXCEL_URL")
+env_path = setting("EXCEL_FILE")
+
+if not (env_url or env_path):
+    qp_url = (st.query_params.get("url") or st.query_params.get("excel") or "").strip()
+    if "shared_url" not in st.session_state and qp_url:
+        st.session_state["shared_url"] = qp_url
+
+shared_url = "" if (env_url or env_path) else st.session_state.get("shared_url", "").strip()
+active_url = env_url or shared_url
 
 st.sidebar.markdown("### CRPL Controls")
 asof = st.sidebar.date_input("Position as of", datetime.now(IST).date())
@@ -555,10 +599,35 @@ if sb2.button("Reset filters", width="stretch"):
     st.session_state["epoch"] = st.session_state.get("epoch", 0) + 1
 
 sidebar_summary = st.sidebar.empty()
+
+if not (env_url or env_path):
+    with st.sidebar.expander("Shareable Excel link", expanded=bool(shared_url)):
+        with st.form("sidebar_link_form", clear_on_submit=False):
+            sb_link = st.text_input(
+                "Workbook HTTPS URL",
+                value=shared_url,
+                placeholder="https://docs.google.com/... or OneDrive / Dropbox",
+            )
+            c_load, c_clear = st.columns(2)
+            load_clicked = c_load.form_submit_button("Load link", width="stretch")
+            clear_clicked = c_clear.form_submit_button("Clear", width="stretch")
+        if load_clicked:
+            try:
+                _activate_shared_link(sb_link)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        if clear_clicked:
+            _clear_shared_link()
+            st.rerun()
+        if shared_url:
+            st.caption("Share this app URL (`?url=...` is synced in your address bar) or copy the query string below:")
+            st.code(f"?url={quote(shared_url, safe='')}", language="text")
+
 st.sidebar.caption(
     "Automatic checks every 60 seconds while open."
-    if url or path
-    else "Upload mode · Replace the file to refresh."
+    if active_url or env_path
+    else "Upload mode · Replace the file or paste a shareable link."
 )
 with st.sidebar.expander("Formula & field reference", expanded=False):
     st.markdown(
@@ -569,30 +638,48 @@ with st.sidebar.expander("Formula & field reference", expanded=False):
     )
 
 hero_box = st.empty()
+hero_box.markdown(render_hero(asof_date=asof), unsafe_allow_html=True)
 upload = None
-if not (url or path):
-    hero_box.markdown(render_hero(asof_date=asof), unsafe_allow_html=True)
-    upload = st.file_uploader(
-        "Upload CRPL Excel Snapshot (.xlsx or .xlsm • Master tab with headers in row 4)",
-        type=["xlsx", "xlsm"],
-    )
+if not (active_url or env_path):
+    link_tab, upload_tab = st.tabs(["Paste Shareable Excel Link", "Upload Excel Snapshot"])
+    with link_tab:
+        with st.form("landing_link_form"):
+            pasted = st.text_input(
+                "Shareable Excel URL (Google Sheets, Google Drive, OneDrive / SharePoint, Dropbox, or direct .xlsx)",
+                placeholder="https://docs.google.com/spreadsheets/d/.../edit?usp=sharing",
+            )
+            submitted = st.form_submit_button("Load workbook from link", type="primary")
+        if submitted:
+            try:
+                _activate_shared_link(pasted)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+        st.caption(
+            "Tip: Set sharing to **Anyone with the link can view**. Once loaded, the dashboard URL updates with `?url=...` "
+            "so anyone you share that link with sees the live dashboard automatically."
+        )
+    with upload_tab:
+        upload = st.file_uploader(
+            "Upload CRPL Excel Snapshot (.xlsx or .xlsm • Master tab with headers in row 4)",
+            type=["xlsx", "xlsm"],
+        )
     if not upload:
         st.info(
-            "Choose a workbook above to launch KPIs, interactive recovery charts, and client/quarter drilldowns. "
-            "To follow saved changes automatically, configure `EXCEL_FILE` or `EXCEL_URL` as described in `README.md`."
+            "Paste a shareable Excel link or upload a workbook above to launch KPIs, interactive recovery charts, and drilldowns."
         )
         st.stop()
 
 
-@st.fragment(run_every=60 if url or path else None)
+@st.fragment(run_every=60 if (active_url or env_path) else None)
 def show():
     try:
-        if url:
-            blob, stamp = fetch(url, st.session_state.get("version", 0))
-            source = "Live feed"
-        elif path:
-            blob = Path(path).read_bytes()
-            stamp = datetime.fromtimestamp(Path(path).stat().st_mtime, IST)
+        if active_url:
+            blob, stamp = fetch(active_url, st.session_state.get("version", 0))
+            source = "Live feed" if env_url else "Shared link"
+        elif env_path:
+            blob = Path(env_path).read_bytes()
+            stamp = datetime.fromtimestamp(Path(env_path).stat().st_mtime, IST)
             source = "Local workbook"
         else:
             blob = upload.getvalue()
@@ -601,12 +688,27 @@ def show():
         data, names = parse(blob)
     except ValueError as exc:
         st.error(str(exc))
+        if not env_url and shared_url:
+            if st.button("Clear link and choose another source"):
+                _clear_shared_link()
+                st.rerun()
+        return
+    except requests.RequestException as exc:
+        st.error(f"Could not download the Excel link ({exc.__class__.__name__}). Check that the link is public and reachable.")
+        if not env_url and shared_url:
+            if st.button("Clear link and choose another source"):
+                _clear_shared_link()
+                st.rerun()
         return
     except Exception:
         st.error(
             "Could not load the workbook. Check file access, download permissions and the Master layout. "
             "No current figures are displayed."
         )
+        if not env_url and shared_url:
+            if st.button("Clear link and choose another source"):
+                _clear_shared_link()
+                st.rerun()
         return
 
     hero_box.markdown(
